@@ -11,6 +11,8 @@
 //  - Answers the plugin's status requests with the traffic counters.
 //  - Writes the OpenVPN log and the last fatal error to the App Group, so the
 //    app can show why a connection failed (OpenVPN.getLogs(), lastError()).
+//  - Stops the tunnel when the app armed the watchdog and then died
+//    (OpenVPN.startWatchdog(), iOS).
 //  - Never crashes the extension: problems end the tunnel with an error.
 //
 
@@ -37,6 +39,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private var connectedOn: Date?
     private var expireAt: Date?
     private var expiryTimer: DispatchSourceTimer?
+    private var watchdogTimer: DispatchSourceTimer?
+    private var watchdogArmedAtMs: Int64 = 0
     private let log = SharedLog()
 
     // MARK: - Tunnel lifecycle
@@ -100,6 +104,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         startHandler = completionHandler
+        startWatchdog()
         vpnAdapter.connect(using: packetFlow)
     }
 
@@ -107,6 +112,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         log.write("info", "Stopping the tunnel (reason \(reason.rawValue))")
         expiryTimer?.cancel()
         expiryTimer = nil
+        stopWatchdog()
         stopHandler = completionHandler
         if vpnReachability.isTracking {
             vpnReachability.stopTracking()
@@ -166,6 +172,82 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         super.wake()
         // The timer may not have fired while the device slept.
         endExpiredSession()
+    }
+
+    // MARK: - Watchdog
+
+    // openvpn_flutter writes these keys to the App Group while the app's
+    // watchdog is armed (OpenVPN.startWatchdog()): a heartbeat every 10 s.
+    // Defaults are the ones of VpnWatchdogConfig.
+    private enum Watchdog {
+        static let enabledKey = "openvpn_flutter.watchdog.enabled"
+        static let heartbeatKey = "openvpn_flutter.watchdog.heartbeatMs"
+        static let checkIntervalKey = "openvpn_flutter.watchdog.checkIntervalMs"
+        static let staleAfterKey = "openvpn_flutter.watchdog.staleAfterMs"
+        static let startupGraceKey = "openvpn_flutter.watchdog.startupGraceMs"
+        static let defaultCheckIntervalMs: Int64 = 15_000
+        static let defaultStaleAfterMs: Int64 = 35_000
+        static let defaultStartupGraceMs: Int64 = 60_000
+    }
+
+    /// Same rule as openvpn_flutter's vpnWatchdogShouldCut, in milliseconds.
+    /// A heartbeat older than the tunnel start (left over from a previous
+    /// session) does not count: without a heartbeat since the start, the
+    /// tunnel is stopped after startupGraceMs; otherwise once the last
+    /// heartbeat is older than staleAfterMs.
+    static func watchdogShouldCut(nowMs: Int64, armedAtMs: Int64, lastHeartbeatMs: Int64?,
+                                  staleAfterMs: Int64, startupGraceMs: Int64) -> Bool {
+        guard let lastHeartbeatMs = lastHeartbeatMs, lastHeartbeatMs >= armedAtMs else {
+            return nowMs - armedAtMs >= startupGraceMs
+        }
+        return nowMs - lastHeartbeatMs > staleAfterMs
+    }
+
+    private static func nowMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    private static func milliseconds(_ defaults: UserDefaults?, _ key: String, _ fallback: Int64) -> Int64 {
+        let value = (defaults?.object(forKey: key) as? NSNumber)?.int64Value ?? 0
+        return value > 0 ? value : fallback
+    }
+
+    private func startWatchdog() {
+        stopWatchdog()
+        guard let groupIdentifier = groupIdentifier else { return }
+        let interval = Self.milliseconds(UserDefaults(suiteName: groupIdentifier),
+                                         Watchdog.checkIntervalKey, Watchdog.defaultCheckIntervalMs)
+        watchdogArmedAtMs = Self.nowMs()
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + .milliseconds(Int(interval)),
+                       repeating: .milliseconds(Int(interval)), leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            self?.checkWatchdog()
+        }
+        timer.resume()
+        watchdogTimer = timer
+    }
+
+    private func stopWatchdog() {
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+    }
+
+    private func checkWatchdog() {
+        guard let groupIdentifier = groupIdentifier else { return }
+        let defaults = UserDefaults(suiteName: groupIdentifier)
+        guard defaults?.bool(forKey: Watchdog.enabledKey) == true else { return }
+        let lastHeartbeatMs = (defaults?.object(forKey: Watchdog.heartbeatKey) as? NSNumber)?.int64Value
+        let cut = Self.watchdogShouldCut(
+            nowMs: Self.nowMs(),
+            armedAtMs: watchdogArmedAtMs,
+            lastHeartbeatMs: lastHeartbeatMs,
+            staleAfterMs: Self.milliseconds(defaults, Watchdog.staleAfterKey, Watchdog.defaultStaleAfterMs),
+            startupGraceMs: Self.milliseconds(defaults, Watchdog.startupGraceKey, Watchdog.defaultStartupGraceMs))
+        guard cut else { return }
+        log.write("info", "Watchdog: no heartbeat from the app, stopping the tunnel")
+        // stopTunnel(with:), called back by the system, cancels the timer.
+        cancelTunnelWithError(nil)
     }
 
     private func fail(_ error: Error, _ completionHandler: (Error?) -> Void) {

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'model/vpn_log.dart';
 import 'model/vpn_stage.dart';
 import 'model/vpn_status.dart';
+import 'vpn_watchdog.dart';
 
 export 'model/vpn_stage.dart';
 
@@ -64,6 +65,7 @@ class OpenVPN {
   StreamSubscription<dynamic>? _stageSubscription;
   Timer? _statusTimer;
   _TrafficSample? _lastSample;
+  Timer? _watchdogHeartbeatTimer;
 
   final StreamController<VPNStage> _stageController =
       StreamController<VPNStage>.broadcast();
@@ -214,7 +216,10 @@ class OpenVPN {
 
   /// Disconnects, and completes once the tunnel is down (or after
   /// [disconnectTimeout]). Never throws; does nothing when not connected.
+  ///
+  /// Also disarms the watchdog (see [startWatchdog]).
   Future<void> disconnect() async {
+    _stopHeartbeat();
     try {
       await _channelControl.invokeMethod("disconnect");
     } on PlatformException catch (e) {
@@ -232,6 +237,69 @@ class OpenVPN {
     } on StateError {
       // dispose() closed the stream.
     }
+  }
+
+  /// Arms the tunnel watchdog: the tunnel is stopped when this app dies
+  /// without calling [disconnect] (a crash, or the app killed from the app
+  /// switcher). Off by default.
+  ///
+  /// While armed, this engine sends a heartbeat every
+  /// [VpnWatchdogConfig.heartbeatInterval]. The VPN side stops the tunnel once
+  /// the last heartbeat is older than [VpnWatchdogConfig.staleAfter] (35 s by
+  /// default). [disconnect] and [stopWatchdog] disarm it.
+  ///
+  /// * Android: checked by the plugin in the process of the VPN service.
+  /// * iOS: checked by the packet tunnel provider, through the App Group; see
+  ///   the README for the provider code.
+  ///
+  /// Returns `false` when the platform has no watchdog (macOS and others);
+  /// nothing is armed then.
+  Future<bool> startWatchdog(
+      {VpnWatchdogConfig config = const VpnWatchdogConfig()}) async {
+    if (!_initialized) {
+      throw StateError("OpenVPN needs to be initialized before the watchdog");
+    }
+    config.validate();
+    _stopHeartbeat();
+    try {
+      await _channelControl.invokeMethod(
+          "watchdog_start", config.toArguments());
+    } on MissingPluginException {
+      return false;
+    }
+    if (_disposed) return true;
+    _watchdogHeartbeatTimer =
+        Timer.periodic(config.heartbeatInterval, (_) => _sendHeartbeat());
+    return true;
+  }
+
+  /// Disarms the tunnel watchdog; the tunnel stays up. [disconnect] does it
+  /// too.
+  Future<void> stopWatchdog() async {
+    _stopHeartbeat();
+    try {
+      await _channelControl.invokeMethod("watchdog_stop");
+    } on MissingPluginException {
+      // No watchdog on this platform.
+    }
+  }
+
+  /// Whether this engine is sending watchdog heartbeats.
+  bool get isWatchdogArmed => _watchdogHeartbeatTimer != null;
+
+  Future<void> _sendHeartbeat() async {
+    try {
+      await _channelControl.invokeMethod("watchdog_heartbeat");
+    } on PlatformException catch (e) {
+      debugPrint("openvpn_flutter: watchdog heartbeat failed: ${e.message}");
+    } on MissingPluginException {
+      _stopHeartbeat();
+    }
+  }
+
+  void _stopHeartbeat() {
+    _watchdogHeartbeatTimer?.cancel();
+    _watchdogHeartbeatTimer = null;
   }
 
   /// Whether the tunnel is up.
@@ -297,8 +365,12 @@ class OpenVPN {
 
   /// Stops listening to the native side. The VPN itself keeps its state;
   /// create a new [OpenVPN] to use it again.
+  ///
+  /// An armed watchdog receives no heartbeat anymore and stops the tunnel;
+  /// call [stopWatchdog] first to keep the tunnel up.
   void dispose() {
     _disposed = true;
+    _stopHeartbeat();
     _statusTimer?.cancel();
     _statusTimer = null;
     _stageSubscription?.cancel();

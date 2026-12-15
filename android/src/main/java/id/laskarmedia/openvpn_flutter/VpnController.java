@@ -108,6 +108,9 @@ final class VpnController implements VpnStatus.StateListener, VpnStatus.ByteCoun
     private int stopRetriesLeft;
     private final Runnable stopRetry = this::retryStop;
 
+    /** Process-wide, like the VPN service: it watches the FlutterEngines that armed it. */
+    private final VpnWatchdog watchdog = new VpnWatchdog(main, this::stop);
+
     @Nullable
     private PendingPermission pendingPermission;
 
@@ -208,8 +211,9 @@ final class VpnController implements VpnStatus.StateListener, VpnStatus.ByteCoun
         }
     }
 
-    /** Stops the VPN if one is running or starting. Safe to call at any time. */
+    /** Stops the VPN if one is running or starting, and disarms the watchdog. Safe to call at any time. */
     void stop() {
+        watchdog.stop();
         PendingPermission pending = pendingPermission;
         if (pending != null && pending.profile != null) {
             // Still waiting for the VPN dialog: the connection must not start afterwards.
@@ -302,6 +306,22 @@ final class VpnController implements VpnStatus.StateListener, VpnStatus.ByteCoun
         } catch (IllegalArgumentException ignored) {
             // Already unbound.
         }
+    }
+
+    // endregion
+
+    // region Watchdog
+
+    void startWatchdog(long checkIntervalMs, long staleAfterMs, long startupGraceMs) {
+        watchdog.start(checkIntervalMs, staleAfterMs, startupGraceMs);
+    }
+
+    void watchdogHeartbeat() {
+        watchdog.heartbeat();
+    }
+
+    void stopWatchdog() {
+        watchdog.stop();
     }
 
     // endregion
