@@ -226,6 +226,17 @@ public class OpenVPNFlutterPlugin implements FlutterPlugin, ActivityAware, Metho
             case "open_vpn_settings":
                 result.success(openVpnSettings());
                 break;
+            case "watchdog_start":
+                startWatchdog(call, result);
+                break;
+            case "watchdog_heartbeat":
+                controller.watchdogHeartbeat();
+                result.success(null);
+                break;
+            case "watchdog_stop":
+                controller.stopWatchdog();
+                result.success(null);
+                break;
             case "dispose":
                 result.success(null);
                 break;
@@ -243,6 +254,20 @@ public class OpenVPNFlutterPlugin implements FlutterPlugin, ActivityAware, Metho
         if (stopOnTaskRemoved != null) {
             OpenVPNService.setStopOnTaskRemoved(stopOnTaskRemoved);
         }
+    }
+
+    private void startWatchdog(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+        Number checkInterval = call.argument("checkIntervalMs");
+        Number staleAfter = call.argument("staleAfterMs");
+        Number startupGrace = call.argument("startupGraceMs");
+        if (checkInterval == null || staleAfter == null || startupGrace == null
+                || checkInterval.longValue() <= 0 || staleAfter.longValue() <= 0
+                || startupGrace.longValue() < 0) {
+            result.error("invalid_argument", "Invalid watchdog settings", null);
+            return;
+        }
+        controller.startWatchdog(checkInterval.longValue(), staleAfter.longValue(), startupGrace.longValue());
+        result.success(null);
     }
 
     private void connect(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
