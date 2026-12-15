@@ -212,6 +212,13 @@ follows this contract works (TunnelKit/Partout, a fork, ...):
   `<milliseconds>\t<level>\t<message>`.
 - The last fatal error goes to the App Group's `UserDefaults` under
   `openvpn_flutter.lastError`.
+- Optional, for the [watchdog](#stop-the-tunnel-when-the-app-dies-android-ios):
+  while `openvpn_flutter.watchdog.enabled` is `true` in the App Group's
+  `UserDefaults`, stop the tunnel once `openvpn_flutter.watchdog.heartbeatMs`
+  (milliseconds since 1970) is older than `openvpn_flutter.watchdog.staleAfterMs`.
+  Check every `openvpn_flutter.watchdog.checkIntervalMs`. A heartbeat older than
+  the tunnel start does not count; without a newer one, wait
+  `openvpn_flutter.watchdog.startupGraceMs` from the tunnel start.
 
 </details>
 
@@ -537,6 +544,33 @@ without VPN". `openvpn.openVpnSettings()` opens that screen.
 ```dart
 openvpn.initialize(disconnectOnTaskRemoved: true);
 ```
+
+### Stop the tunnel when the app dies (Android, iOS)
+
+A crash, or the app killed from the app switcher, leaves the tunnel up. Arm the
+watchdog once connected: the engine then sends a heartbeat every 10 s and the
+VPN side stops the tunnel once the last one is older than 35 s (checked every
+15 s; until a first heartbeat newer than the tunnel start arrives, it waits
+60 s). `disconnect()` and `stopWatchdog()` disarm it. Off by default.
+
+```dart
+await openvpn.startWatchdog(); // or startWatchdog(config: VpnWatchdogConfig(...))
+await openvpn.stopWatchdog();
+```
+
+- Android: checked by the plugin in the app process, which the VPN service
+  keeps alive after the app's UI and FlutterEngine are gone.
+- iOS: checked by the packet tunnel provider, from the heartbeat the plugin
+  writes to the App Group. The provider above does it; your own provider has to
+  follow the [contract](#4-packet-tunnel-provider). A suspended app sends no
+  heartbeat either: keep the app running in the background, or call
+  `stopWatchdog()` when it goes to the background, if the tunnel must stay up.
+- Other platforms (macOS included) have no watchdog: `startWatchdog()` returns
+  `false`. On macOS a System Extension runs as root and may not share the App
+  Group with the app.
+
+`dispose()` stops the heartbeats without disarming: call `stopWatchdog()`
+first to keep the tunnel up.
 
 ### Without an activity (Android)
 
