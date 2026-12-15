@@ -87,6 +87,22 @@ public class OpenVPNFlutterPlugin: NSObject, FlutterPlugin {
             result(true)
         case "open_vpn_settings":
             result(false)
+        #if os(iOS)
+        // macOS has no watchdog: a System Extension runs as root and may not
+        // share the App Group with the app (see the README).
+        case "watchdog_start":
+            vpn.startWatchdog(
+                checkIntervalMs: (arguments["checkIntervalMs"] as? NSNumber)?.int64Value,
+                staleAfterMs: (arguments["staleAfterMs"] as? NSNumber)?.int64Value,
+                startupGraceMs: (arguments["startupGraceMs"] as? NSNumber)?.int64Value,
+                completion: result)
+        case "watchdog_heartbeat":
+            vpn.watchdogHeartbeat()
+            result(nil)
+        case "watchdog_stop":
+            vpn.stopWatchdog()
+            result(nil)
+        #endif
         case "dispose":
             result(nil)
         default:
@@ -146,6 +162,13 @@ final class VPNController {
         static let legacyStatusKey = "connectionUpdate"
         /// The provider's log file, relative to the App Group container.
         static let logPath = "openvpn_flutter/vpn.log"
+        /// Watchdog (written by the app, read by the provider): whether it is
+        /// armed, the last heartbeat (milliseconds since 1970) and its settings.
+        static let watchdogEnabledKey = "openvpn_flutter.watchdog.enabled"
+        static let watchdogHeartbeatKey = "openvpn_flutter.watchdog.heartbeatMs"
+        static let watchdogCheckIntervalKey = "openvpn_flutter.watchdog.checkIntervalMs"
+        static let watchdogStaleAfterKey = "openvpn_flutter.watchdog.staleAfterMs"
+        static let watchdogStartupGraceKey = "openvpn_flutter.watchdog.startupGraceMs"
     }
 
     var onStage: ((String) -> Void)?
@@ -358,6 +381,7 @@ final class VPNController {
     }
 
     func disconnect() {
+        stopWatchdog()
         generation += 1
         expiryTimer?.invalidate()
         expiryTimer = nil
@@ -367,6 +391,47 @@ final class VPNController {
         }
         stopRequested = true
         manager.connection.stopVPNTunnel()
+    }
+
+    // MARK: Watchdog
+
+    /// The packet tunnel provider stops the tunnel when the heartbeat written
+    /// here gets stale (see PacketTunnelProvider.swift).
+    func startWatchdog(checkIntervalMs: Int64?, staleAfterMs: Int64?, startupGraceMs: Int64?,
+                       completion: @escaping FlutterResult) {
+        guard let group = groupIdentifier, let defaults = UserDefaults(suiteName: group) else {
+            completion(FlutterError(code: "not_initialized",
+                                    message: "Call initialize() before startWatchdog()",
+                                    details: nil))
+            return
+        }
+        guard let checkIntervalMs = checkIntervalMs, checkIntervalMs > 0,
+              let staleAfterMs = staleAfterMs, staleAfterMs > 0,
+              let startupGraceMs = startupGraceMs, startupGraceMs >= 0
+        else {
+            completion(FlutterError(code: "invalid_argument",
+                                    message: "Invalid watchdog settings",
+                                    details: nil))
+            return
+        }
+        defaults.set(checkIntervalMs, forKey: Shared.watchdogCheckIntervalKey)
+        defaults.set(staleAfterMs, forKey: Shared.watchdogStaleAfterKey)
+        defaults.set(startupGraceMs, forKey: Shared.watchdogStartupGraceKey)
+        watchdogHeartbeat()
+        defaults.set(true, forKey: Shared.watchdogEnabledKey)
+        completion(nil)
+    }
+
+    func watchdogHeartbeat() {
+        guard let group = groupIdentifier else { return }
+        UserDefaults(suiteName: group)?.set(
+            Int64(Date().timeIntervalSince1970 * 1000), forKey: Shared.watchdogHeartbeatKey)
+    }
+
+    func stopWatchdog() {
+        guard let group = groupIdentifier, let defaults = UserDefaults(suiteName: group) else { return }
+        defaults.set(false, forKey: Shared.watchdogEnabledKey)
+        defaults.removeObject(forKey: Shared.watchdogHeartbeatKey)
     }
 
     private func waitUntilDisconnected(timeout: TimeInterval, then action: @escaping () -> Void) {
